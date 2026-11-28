@@ -27,6 +27,7 @@ import {
   FaGift,
   FaVideoSlash,
   FaFloppyDisk,
+  FaGaugeHigh,
 } from "react-icons/fa6";
 import type { IconType } from "react-icons";
 import { API_URL } from "@/app/lib/config";
@@ -67,6 +68,17 @@ const fmtTime = (ms: number) => {
 const MEMORY_LIMIT = 500 * 1024 * 1024; // batas bila tak bisa menulis langsung ke disk
 
 /** Satu baris menu pengaturan: ikon, label, nilai saat ini, dan panah (bila membuka submenu). Ukuran lega agar mudah diklik. */
+// Pilihan kecepatan di menu. Di atas 1x suara tetap natural (pitch dijaga), di bawah 1x memberi bantalan buffer.
+const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4];
+
+// Jaga nada suara saat dipercepat/diperlambat di semua mesin browser (Chrome/Edge, Firefox, Safari).
+function applyPitch(v: HTMLVideoElement) {
+  const x = v as HTMLVideoElement & { webkitPreservesPitch?: boolean; mozPreservesPitch?: boolean };
+  x.preservesPitch = true;
+  x.webkitPreservesPitch = true;
+  x.mozPreservesPitch = true;
+}
+
 function MenuRow({
   icon: Icon,
   label,
@@ -187,7 +199,16 @@ export default function LivePlayer({
   const [autoIdx, setAutoIdx] = useState(autoStart);
   const autoBaseRef = useRef({ n: 0, t: 0 });
   const rawCandidatesRef = useRef<string[]>([]);
-  const userRateRef = useRef(1); // kecepatan yang diminta pengguna/ekstensi (mis. Video Speed Controller)
+  // Kecepatan yang diminta pengguna/ekstensi (mis. Video Speed Controller); tersimpan agar diingat antar sesi.
+  const [speed, setSpeedState] = useState(() => {
+    try {
+      const n = Number(localStorage.getItem("tt-speed"));
+      return n >= 0.25 && n <= 4 ? n : 1;
+    } catch {
+      return 1;
+    }
+  });
+  const userRateRef = useRef(speed);
   const [useProxy, setUseProxy] = useState(false);
   const [restartKey, setRestartKey] = useState(0); // dinaikkan oleh penjaga macet untuk memulai ulang pemutar
   useEffect(() => {
@@ -425,6 +446,10 @@ export default function LivePlayer({
     } else {
       video.muted = true; // senyap sampai ditukar, agar tidak ada suara ganda
     }
+    // Kecepatan & pitch dipasang SEBELUM sumber dipasang: memuat sumber baru mereset playbackRate ke defaultPlaybackRate.
+    applyPitch(video);
+    video.defaultPlaybackRate = userRateRef.current;
+    video.playbackRate = userRateRef.current;
     setFailed(false);
     setFailReason(null);
     // dims sengaja TIDAK di-reset: ukuran gambar lama dipertahankan sampai yang baru diketahui, agar bentuk kartu/layout tidak melompat saat kualitas diganti.
@@ -495,6 +520,7 @@ export default function LivePlayer({
         if (seamless && old && old !== video) {
           video.muted = old.muted; // warisi suara/volume dari video lama
           video.volume = old.volume;
+          video.playbackRate = userRateRef.current; // kecepatan pilihan ikut terbawa ke video baru
         }
         activeDestroyRef.current?.(); // bongkar pemutar lama (setelah yang baru siap)
         activeDestroyRef.current = () => destroy?.();
@@ -1075,14 +1101,31 @@ export default function LivePlayer({
       ours.set(v, r);
       v.playbackRate = r;
     };
+    const seen = new WeakMap<HTMLVideoElement, number>();
     const onRate = (e: Event) => {
       const v = e.target as HTMLVideoElement;
+      const cur = v.playbackRate;
+      // Event "ratechange" juga muncul saat defaultPlaybackRate diubah (kecepatan sebenarnya tidak berubah): abaikan.
+      if (seen.get(v) !== undefined && Math.abs((seen.get(v) as number) - cur) < 0.001) return;
+      seen.set(v, cur);
+      if (v !== videoRef.current) return; // elemen cadangan yang tidak tampil bukan sumber permintaan pengguna
       const mine = ours.get(v);
-      if (mine !== undefined && Math.abs(v.playbackRate - mine) < 0.001) return; // perubahan dari kita sendiri
-      userRateRef.current = v.playbackRate; // dari pengguna/ekstensi
+      if (mine !== undefined && Math.abs(cur - mine) < 0.001) return; // perubahan dari kita sendiri
+      if (Math.abs(userRateRef.current - cur) < 0.001) return;
+      userRateRef.current = cur; // dari pengguna/ekstensi
+      setSpeedState(cur); // tampilan menu ikut berubah
+      try {
+        localStorage.setItem("tt-speed", String(cur));
+      } catch {
+        /* abaikan */
+      }
+      els.forEach((x) => (x.defaultPlaybackRate = cur)); // tahan saat sumber dimuat ulang
     };
     const els = [vidA.current, vidB.current].filter(Boolean) as HTMLVideoElement[];
-    els.forEach((v) => v.addEventListener("ratechange", onRate));
+    els.forEach((v) => {
+      applyPitch(v);
+      v.addEventListener("ratechange", onRate);
+    });
     let slow = false;
     let catching = false;
     const t = setInterval(() => {
@@ -1146,6 +1189,23 @@ export default function LivePlayer({
     }, 1000);
     return () => clearInterval(t);
   }, [lowLatency]);
+  // Pilih kecepatan dari menu: berlaku untuk gambar sekaligus suara (satu elemen media), pitch tetap dijaga.
+  const setSpeed = (r: number) => {
+    const x = Math.min(4, Math.max(0.25, Math.round(r * 100) / 100));
+    userRateRef.current = x;
+    setSpeedState(x);
+    try {
+      localStorage.setItem("tt-speed", String(x));
+    } catch {
+      /* abaikan */
+    }
+    [vidA.current, vidB.current].forEach((v) => {
+      if (!v) return;
+      applyPitch(v);
+      v.defaultPlaybackRate = x;
+      v.playbackRate = x; // kedua elemen disamakan, supaya video cadangan tidak membawa kecepatan lama saat ditukar
+    });
+  };
   const goLive = () => {
     const v = videoRef.current;
     if (!v || !v.buffered.length) return;
@@ -1631,6 +1691,43 @@ export default function LivePlayer({
                       }}
                     />
                   )}
+                  <div className="px-4 py-2.5">
+                    <div className="mb-2 flex items-center gap-3.5">
+                      <FaGaugeHigh aria-hidden className="h-5 w-5 shrink-0 text-white/85" />
+                      <span className="flex-1">Kecepatan (video + suara)</span>
+                      <span className="tabular-nums text-accent-2">{speed}x</span>
+                    </div>
+                    <div role="radiogroup" aria-label="Kecepatan putar" className="flex flex-wrap gap-1.5">
+                      {SPEEDS.map((s) => (
+                        <button
+                          key={s}
+                          type="button"
+                          role="radio"
+                          aria-checked={Math.abs(speed - s) < 0.001}
+                          onClick={() => setSpeed(s)}
+                          className={`rounded-lg px-2.5 py-1 text-xs tabular-nums transition ${
+                            Math.abs(speed - s) < 0.001 ? "bg-accent-2 font-semibold text-black" : "bg-white/10 text-white hover:bg-white/20"
+                          }`}
+                        >
+                          {s}x
+                        </button>
+                      ))}
+                    </div>
+                    <div className="mt-2 flex items-center gap-2 text-xs text-white/70">
+                      <span>Kustom</span>
+                      <input
+                        type="number"
+                        min={0.25}
+                        max={4}
+                        step={0.05}
+                        value={speed}
+                        onChange={(e) => Number(e.target.value) > 0 && setSpeed(Number(e.target.value))}
+                        aria-label="Kecepatan kustom"
+                        className="w-20 rounded-md border border-white/15 bg-black/30 px-2 py-1 text-white"
+                      />
+                      {speed > 1.01 && lag !== null && lag < 1.5 && <span className="text-amber-300">menunggu buffer…</span>}
+                    </div>
+                  </div>
                   <MenuRow
                     icon={FaBolt}
                     label="Latensi rendah"
